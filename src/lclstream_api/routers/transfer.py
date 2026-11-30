@@ -1,11 +1,5 @@
-import logging
-
 import psik
-from fastapi import (
-    APIRouter,
-    BackgroundTasks,
-    HTTPException,
-)
+from fastapi import APIRouter, BackgroundTasks
 from lclstreamer.models.parameters import Parameters
 from svcs.fastapi import DepContainer
 
@@ -13,12 +7,10 @@ from ..adapters.store.ports import PortDatabase
 from ..adapters.store.transfers import XferDatabase
 from ..auth.current_user import CurrentUser
 from ..config import Config
+from ..core.enums import JobState
 from ..core.models import ClientName
-from ..services.transfer import create_transfer, submit_job
+from ..services import transfer as transfer_svc
 from .schemas import TransferInfo, TransferStatus
-
-_logger = logging.getLogger(__name__)
-
 
 transfers = APIRouter(responses={401: {"description": "Unauthorized"}})
 
@@ -30,7 +22,7 @@ async def list_transfers(
     user: CurrentUser,
     index: int = 0,
     limit: int | None = None,
-    state: psik.JobState | None = None,
+    state: JobState | None = None,
 ) -> list[TransferStatus]:
     """
     Get information about transfers owned by the authenticated user.
@@ -40,44 +32,28 @@ async def list_transfers(
       - limit: (optional) how many TransferStatus-s to retrieve
       - state: (optional) filter by job state
     """
-
     db, ports = await services.aget(XferDatabase, PortDatabase)
-
+    items = transfer_svc.list_transfers(
+        db, ports, user, index=index, limit=limit, state=state
+    )
     out = []
-    for transfer_id, entry in ports.items():
-        if entry.user != user:
-            continue
-        try:
-            xfer = db[transfer_id]
-        except KeyError:
-            continue
-
-        cstate = xfer.states[ClientName.cache]
-        if state is not None and state != cstate:
-            continue
+    for entry, xfer in items:
         last = xfer.log[-1]
         out.append(
             TransferStatus(
-                id=transfer_id,
+                id=entry.id,
                 url=entry.external_url,
                 user=entry.user,
                 time=last.time,
                 jobndx=last.jobndx,
-                state=cstate,
+                state=xfer.states[ClientName.cache],
                 info=last.info,
             )
         )
-    out.sort(key=lambda x: -float(x.id))
-    if index is not None and index > 0:
-        if index >= len(out):
-            out = []
-        else:
-            out = out[index:]
-    if limit is not None:
-        out = out[:limit]
     return out
 
 
+# TODO: declare responses={400, 500} (or 502/503 once error mapping is updated).
 @transfers.post("/", include_in_schema=False)
 @transfers.post("")
 async def new_transfer(
@@ -99,59 +75,9 @@ async def new_transfer(
     db, ports, cfg, mgr = await services.aget(
         XferDatabase, PortDatabase, Config, psik.JobManager
     )
-
-    try:
-        entry = ports.create(user)
-    except RuntimeError:
-        _logger.error("Out of ports.")
-        raise HTTPException(status_code=500, detail="Out of ports.") from None
-
-    def on_complete():
-        return ports.delete(entry.id)
-
-    try:
-        producer_job, forwarder_job, xfer = await create_transfer(
-            entry, request, mgr, cfg, on_complete
-        )
-    except Exception:
-        on_complete()
-        raise
-
-    # all these error states mean the transfer never started
-    # and jobs are either un-created or stuck at "new" state
-    if isinstance(producer_job, Exception):
-        on_complete()
-        raise HTTPException(
-            status_code=400, detail=f"Error creating producer job: {str(producer_job)}"
-        )
-    if producer_job.spec.directory is None:
-        on_complete()
-        raise HTTPException(
-            status_code=500, detail="Error creating producer job directory."
-        )
-
-    if isinstance(forwarder_job, Exception):
-        on_complete()
-        raise HTTPException(
-            status_code=400,
-            detail=f"Error creating forwarder job: {str(forwarder_job)}",
-        )
-    if forwarder_job.spec.directory is None:
-        on_complete()
-        raise HTTPException(
-            status_code=500, detail="Error creating forwarder job directory."
-        )
-
-    if isinstance(xfer, Exception):
-        on_complete()
-        raise HTTPException(
-            status_code=400, detail=f"Error creating port pair: {str(xfer)}"
-        )
-
-    db.add(entry.id, xfer)
-    # Submit jobs to the queue
-    bg_tasks.add_task(submit_job, forwarder_job, xfer, ClientName.cache)
-    bg_tasks.add_task(submit_job, producer_job, xfer, ClientName.producer)
+    entry, xfer = await transfer_svc.start_transfer(
+        db, ports, cfg, mgr, user, request, schedule=bg_tasks.add_task
+    )
 
     last = xfer.log[-1]
     return TransferStatus(
@@ -165,6 +91,7 @@ async def new_transfer(
     )
 
 
+# TODO: declare responses={403, 404} on /{id} routes for OpenAPI visibility.
 @transfers.get("/{id}")
 async def get_transfer(
     id: int, services: DepContainer, user: CurrentUser
@@ -175,27 +102,14 @@ async def get_transfer(
     Returns information associated with this transfer.
     """
     db, ports = await services.aget(XferDatabase, PortDatabase)
-    try:
-        xfer = db[id]
-        entry = ports[id]
-    except KeyError:
-        raise HTTPException(status_code=404, detail="Transfer is not active.") from None
-    if entry.user != user:
-        raise HTTPException(status_code=403, detail="Access denied.")
+    entry, xfer = transfer_svc.get_transfer(db, ports, user, id)
     return TransferInfo(user=entry.user, log=xfer.log, metrics=xfer.cache_metrics)
 
 
+# TODO: declare responses={403, 404} on /{id} routes for OpenAPI visibility.
 @transfers.delete("/{id}")
 async def cancel_transfer(
     id: int, bg_tasks: BackgroundTasks, services: DepContainer, user: CurrentUser
 ) -> None:
     db, ports = await services.aget(XferDatabase, PortDatabase)
-    # Cancel job
-    try:
-        xfer = db[id]
-        entry = ports[id]
-    except KeyError:
-        raise HTTPException(status_code=404, detail="Transfer is not active.") from None
-    if entry.user != user:
-        raise HTTPException(status_code=403, detail="Access denied.")
-    bg_tasks.add_task(xfer.cancel_job)
+    transfer_svc.cancel_transfer(db, ports, user, id, schedule=bg_tasks.add_task)
