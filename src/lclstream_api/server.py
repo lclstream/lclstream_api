@@ -11,6 +11,7 @@ from .adapters.store.ports import PortDatabase
 from .adapters.store.transfers import XferDatabase
 from .auth import AuthBackend
 from .config import Config, load_config, to_mgr
+from .exceptions import register_exception_handlers
 from .routers.callback import callback
 from .routers.transfer import transfers
 
@@ -56,6 +57,7 @@ api.include_router(
     prefix="/transfers",
     tags=["transfers"],
 )
+register_exception_handlers(api)
 
 
 @svcs.fastapi.lifespan
