@@ -22,6 +22,12 @@ from ..core.models import (
     PortTransition,
     empty_metric,
 )
+from ..core.transfer import (
+    TransferAction,
+    TransferSnapshot,
+    plan_cancel,
+    plan_transition,
+)
 from ..exceptions import BadRequest, Forbidden, NotFound, ServiceError
 
 if TYPE_CHECKING:
@@ -31,12 +37,10 @@ _logger = logging.getLogger(__name__)
 
 
 class Transfer:
-    """Transfer implements a finite-state machine that tracks the
-    status of a given transfer.
-    """
+    """Transfer tracks job handles, audit log, and lifecycle snapshot."""
 
     id: int
-    states: dict[ClientName, JobState]
+    snapshot: TransferSnapshot
     log: list[PortTransition]
     producer_job: Job | None
     forwarder_job: Job | None
@@ -46,12 +50,7 @@ class Transfer:
     def __init__(self, id: int, on_complete: Callable | None = None):
         self.id = id
         self.on_complete = on_complete
-        self.states = {}
-
-        # ensure all clients are in some state.
-        for name in ClientName:
-            if name not in self.states:
-                self.states[name] = JobState.new
+        self.snapshot = TransferSnapshot()
         self.log = []
         self.producer_job = None
         self.forwarder_job = None
@@ -59,25 +58,41 @@ class Transfer:
 
         # TODO: setup a timer here
 
-    async def _cancel_producer(self, finalize=True):
+    @property
+    def states(self) -> dict[ClientName, JobState]:
+        return {
+            ClientName.cache: self.snapshot.cache_state,
+            ClientName.producer: self.snapshot.producer_state,
+        }
+
+    async def _cancel_producer(self) -> None:
         job = self.producer_job
-        if job is None or self.states[ClientName.producer].is_final():
+        if job is None or self.snapshot.producer_state.is_final():
             return
-        if finalize:
-            self.done()
-
-        self.states[ClientName.producer] = JobState.canceled
+        self.snapshot = plan_transition(
+            self.snapshot, producer=JobState.canceled
+        ).snapshot
         await job.cancel()
 
-    async def _cancel_forwarder(self, finalize=True):
+    async def _cancel_forwarder(self) -> None:
         job = self.forwarder_job
-        if job is None or self.states[ClientName.cache].is_final():
+        if job is None or self.snapshot.cache_state.is_final():
             return
-        if finalize:
-            self.done()
-
-        self.states[ClientName.cache] = JobState.canceled
+        self.snapshot = plan_transition(self.snapshot, cache=JobState.canceled).snapshot
         await job.cancel()
+
+    async def _run_actions(
+        self, actions: tuple[TransferAction, ...], *, finalize: bool
+    ) -> None:
+        try:
+            for action in actions:
+                if action == TransferAction.cancel_producer:
+                    await self._cancel_producer()
+                elif action == TransferAction.cancel_cache:
+                    await self._cancel_forwarder()
+        finally:
+            if finalize:
+                self.done()
 
     def transition(
         self,
@@ -96,65 +111,74 @@ class Transfer:
                 time=time.time(), client=name, state=state, jobndx=jobndx, info=info
             )
         )
+        prev_state = self.states[name]
         _logger.debug(
             "Transfer(%d) %s: %s -> %s",
             self.id,
             name.value,
-            self.states[name].value,
+            prev_state.value,
             state.value,
         )
-        self.states[name] = state
-        if name == ClientName.producer:
-            if state == JobState.new:
-                assert job is not None
+        if state == JobState.new:
+            assert job is not None
+            if name == ClientName.producer:
                 self.producer_job = job
-                # cancel job if cache is not yet alive
-                if self.states[ClientName.cache].is_final():
-                    _logger.error(
-                        "Transfer(%d): cache is %s at %s",
-                        self.id,
-                        self.states[ClientName.cache].value,
-                        str(self.log[-1]),
-                    )
-                    return self._cancel_producer
-            elif state.is_final():
-                # "Normal" termination path.
-                # This is a little excessive, since
-                # the forwarder *should* shut down on its own...
-                return self._cancel_forwarder
-
-        elif name == ClientName.cache:
-            if state == JobState.new:
-                assert job is not None
+            elif name == ClientName.cache:
                 self.forwarder_job = job
 
-            if state.is_final():
-                if not self.states[ClientName.producer].is_final():
-                    _logger.warning(
-                        "Transfer(%d): Cache completed while producer is %s - canceling.",
-                        self.id,
-                        self.states[ClientName.producer].value,
-                    )
-                    return self._cancel_producer
+        match name:
+            case ClientName.cache:
+                result = plan_transition(self.snapshot, cache=state)
+            case ClientName.producer:
+                result = plan_transition(self.snapshot, producer=state)
+            case _:
+                raise ValueError(f"Unsupported client: {name}")
+        self.snapshot = result.snapshot
+        finalized = result.snapshot.state.is_final()
 
-                # both finalized - normal completion path.
+        if (
+            name == ClientName.producer
+            and state == JobState.new
+            and TransferAction.cancel_producer in result.actions
+        ):
+            _logger.error(
+                "Transfer(%d): cache is %s at %s",
+                self.id,
+                self.snapshot.cache_state.value,
+                str(self.log[-1]),
+            )
+        elif name == ClientName.cache and state.is_final():
+            if TransferAction.cancel_producer in result.actions:
+                _logger.warning(
+                    "Transfer(%d): Cache completed while producer is %s - canceling.",
+                    self.id,
+                    self.snapshot.producer_state.value,
+                )
+            elif result.snapshot.state == JobState.completed:
                 _logger.info("Transfer(%d): Successful completion.", self.id)
-                self.done()
 
-        # TODO: handle user-initiated transitions here.
-        # (e.g. cancel, which currently calls cancel_job directly.)
-        return None
+        if not result.actions:
+            if finalized:
+                self.done()
+            return None
+
+        async def _execute() -> None:
+            await self._run_actions(result.actions, finalize=finalized)
+
+        return _execute
 
     def done(self) -> None:
         if self.on_complete:
             self.on_complete()
             self.on_complete = None
 
-    async def cancel_job(self):
+    async def cancel_job(self) -> None:
         """Cancel the job associated with this port."""
-        await self._cancel_producer(False)
-        await self._cancel_forwarder(False)
-        self.done()
+        result = plan_cancel(self.snapshot)
+        self.snapshot = result.snapshot
+        await self._run_actions(
+            result.actions, finalize=result.snapshot.state.is_final()
+        )
 
     def metrics(self, metric: CacheMetrics):
         self.cache_metrics = metric
