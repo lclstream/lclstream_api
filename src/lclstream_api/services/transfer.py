@@ -1,14 +1,19 @@
+from __future__ import annotations
+
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import psik
+import psik.web
+from aiohttp.web import HTTPForbidden
 from lclstreamer.models.parameters import Parameters
 from psik import Job, JobManager
 
 from ..adapters.psik.jobs import create_forwarder, create_producer
-from ..adapters.store.ports import PortEntry
+from ..adapters.store.ports import PortDatabase, PortEntry
 from ..config import Config
 from ..core.models import (
     CacheMetrics,
@@ -17,6 +22,10 @@ from ..core.models import (
     PortTransition,
     empty_metric,
 )
+from ..exceptions import BadRequest, Forbidden, NotFound, ServiceError
+
+if TYPE_CHECKING:
+    from ..adapters.store.transfers import XferDatabase
 
 _logger = logging.getLogger(__name__)
 
@@ -237,3 +246,149 @@ async def apply_transition(
     action = xfer.transition(client, state, jobndx, info)
     if action:
         await action()
+
+
+# TODO: move join/filter/sort/pagination into repo.list_transfers once
+# PortDatabase and XferDatabase are unified in SQLAlchemy.
+def list_transfers(
+    db: XferDatabase,
+    ports: PortDatabase,
+    user: str,
+    *,
+    index: int = 0,
+    limit: int | None = None,
+    state: JobState | None = None,
+) -> list[tuple[PortEntry, Transfer]]:
+    out: list[tuple[PortEntry, Transfer]] = []
+    for transfer_id, entry in ports.items():
+        if entry.user != user:
+            continue
+        try:
+            xfer = db[transfer_id]
+        except KeyError:
+            continue
+        if state is not None and state != xfer.states[ClientName.cache]:
+            continue
+        out.append((entry, xfer))
+
+    out.sort(key=lambda pair: -float(pair[0].id))
+    if index > 0:
+        out = out[index:]
+    if limit is not None:
+        out = out[:limit]
+    return out
+
+
+# TODO: drops ports/cfg/mgr/schedule once CacheBackend, ProducerBackend,
+# and SQLAlchemy repo replace the psik/dict wiring
+async def start_transfer(
+    db: XferDatabase,
+    ports: PortDatabase,
+    cfg: Config,
+    mgr: JobManager,
+    user: str,
+    request: Parameters,
+    *,
+    schedule: Callable[..., Any],
+) -> tuple[PortEntry, Transfer]:
+    try:
+        entry = ports.create(user)
+    except RuntimeError:
+        _logger.error("Out of ports.")
+        raise ServiceError("Out of ports.") from None
+
+    def on_complete():
+        return ports.delete(entry.id)
+
+    try:
+        producer_job, forwarder_job, xfer = await create_transfer(
+            entry, request, mgr, cfg, on_complete
+        )
+    except Exception:
+        on_complete()
+        raise
+
+    if isinstance(producer_job, Exception):
+        on_complete()
+        raise BadRequest(f"Error creating producer job: {producer_job}")
+    if producer_job.spec.directory is None:
+        on_complete()
+        raise ServiceError("Error creating producer job directory.")
+
+    if isinstance(forwarder_job, Exception):
+        on_complete()
+        raise BadRequest(f"Error creating forwarder job: {forwarder_job}")
+    if forwarder_job.spec.directory is None:
+        on_complete()
+        raise ServiceError("Error creating forwarder job directory.")
+
+    if isinstance(xfer, Exception):
+        on_complete()
+        raise BadRequest(f"Error creating port pair: {xfer}")
+
+    db.add(entry.id, xfer)
+    schedule(submit_job, forwarder_job, xfer, ClientName.cache)
+    schedule(submit_job, producer_job, xfer, ClientName.producer)
+    return entry, xfer
+
+
+def get_transfer(
+    db: XferDatabase,
+    ports: PortDatabase,
+    user: str,
+    transfer_id: int,
+) -> tuple[PortEntry, Transfer]:
+    try:
+        xfer = db[transfer_id]
+        entry = ports[transfer_id]
+    except KeyError:
+        raise NotFound("Transfer is not active.") from None
+    # TODO: returning 403 vs 404 reveals transfer existence to non-owners;
+    # keep 403 for now to preserve existing behavior.
+    if entry.user != user:
+        raise Forbidden("Access denied.")
+    return entry, xfer
+
+
+def cancel_transfer(
+    db: XferDatabase,
+    ports: PortDatabase,
+    user: str,
+    transfer_id: int,
+    *,
+    schedule: Callable[..., Any],
+) -> None:
+    _, xfer = get_transfer(db, ports, user, transfer_id)
+    schedule(xfer.cancel_job)
+
+
+# TODO: move psik HMAC verification into adapters/psik/ so services/transfer
+# has no psik dependency
+def handle_callback(
+    db: XferDatabase,
+    client: ClientName,
+    cb: psik.Callback,
+    *,
+    body: str,
+    signature: str | None,
+    schedule: Callable[..., Any],
+) -> None:
+    try:
+        xfer, job = db.lookup_job(client, cb.jobid)
+    except KeyError:
+        raise NotFound("Job not found.") from None
+    if job is None:
+        raise NotFound("Job not found.")
+
+    if job.spec.cb_secret:
+        if signature is None:
+            raise Forbidden("x-hub-signature-256 header is missing!")
+        try:
+            psik.web.verify_signature(
+                body, job.spec.cb_secret.get_secret_value(), signature
+            )
+        except HTTPForbidden as exc:
+            # TODO: avoid returning internal verification detail once behavior changes are allowed.
+            raise Forbidden(exc.reason) from exc
+
+    schedule(apply_transition, xfer, client, JobState(cb.state), cb.jobndx, cb.info)
