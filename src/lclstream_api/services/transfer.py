@@ -134,6 +134,7 @@ class Transfer:
             elif name == ClientName.cache:
                 self.forwarder_job = job
 
+        prev_snapshot = self.snapshot
         match name:
             case ClientName.cache:
                 result = plan_transition(self.snapshot, cache=state)
@@ -142,7 +143,11 @@ class Transfer:
             case _:
                 raise ValueError(f"Unsupported client: {name}")
         self.snapshot = result.snapshot
-        finalized = result.snapshot.state.is_final()
+        # Only the transition that first reaches a final state releases ports,
+        # so concurrent/late callbacks can't call done() while cleanup is running.
+        should_finalize = (
+            not prev_snapshot.state.is_final() and result.snapshot.state.is_final()
+        )
 
         if (
             name == ClientName.producer
@@ -166,12 +171,12 @@ class Transfer:
                 _logger.info("Transfer(%d): Successful completion.", self.id)
 
         if not result.actions:
-            if finalized:
+            if should_finalize:
                 self.done()
             return None
 
         async def _execute() -> None:
-            await self._run_actions(result.actions, finalize=finalized)
+            await self._run_actions(result.actions, finalize=should_finalize)
 
         return _execute
 
@@ -182,11 +187,11 @@ class Transfer:
 
     async def cancel_job(self) -> None:
         """Cancel the job associated with this port."""
+        if self.snapshot.state.is_final():
+            return
         result = plan_cancel(self.snapshot)
         self.snapshot = result.snapshot
-        await self._run_actions(
-            result.actions, finalize=result.snapshot.state.is_final()
-        )
+        await self._run_actions(result.actions, finalize=True)
 
     def metrics(self, metric: CacheMetrics):
         self.cache_metrics = metric
