@@ -84,15 +84,23 @@ class Transfer:
     async def _run_actions(
         self, actions: tuple[TransferAction, ...], *, finalize: bool
     ) -> None:
+        errors: list[Exception] = []
         try:
             for action in actions:
-                if action == TransferAction.cancel_producer:
-                    await self._cancel_producer()
-                elif action == TransferAction.cancel_cache:
-                    await self._cancel_forwarder()
+                try:
+                    if action == TransferAction.cancel_producer:
+                        await self._cancel_producer()
+                    elif action == TransferAction.cancel_cache:
+                        await self._cancel_forwarder()
+                except Exception as exc:
+                    errors.append(exc)
         finally:
             if finalize:
                 self.done()
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup(f"Transfer({self.id}) cancel actions failed", errors)
 
     def transition(
         self,
