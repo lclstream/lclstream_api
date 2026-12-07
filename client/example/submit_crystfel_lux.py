@@ -60,6 +60,7 @@ class Settings(BaseSettings):
     )
     account: str = "CSC741"
     partition: str = "batch"
+    reservation: str = "ejfat_demo"
     # Lux rejects --cpus-per-task and hands out cores only with GPU slices,
     # and how many per slice varies by node. All 8 GPUs plus --exclusive is
     # the one shape that reliably gets the full 128 cores for indexamajig.
@@ -216,6 +217,7 @@ def submit(
     #     "--parsable",
     #     f"--account={cfg.account}",
     #     f"--partition={cfg.partition}",
+    #     f"--reservation={cfg.reservation}",
     #     f"--job-name=crystfel-{exp}-{run}",
     #     "--nodes=1",
     #     "--ntasks=1",
@@ -249,6 +251,7 @@ def submit(
         "srun",
         f"--account={cfg.account}",
         f"--partition={cfg.partition}",
+        f"--reservation={cfg.reservation}",
         f"--job-name={job_name}",
         "--nodes=1",
         "--ntasks=1",
