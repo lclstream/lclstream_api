@@ -13,6 +13,8 @@ set -uo pipefail
 # Slurm starts us in the job dir, which the submit script sets.
 JOB_DIR=$PWD
 
+export http_proxy=http://proxy.ccs.ornl.gov:3128/                                                                                                                                       export https_proxy=http://proxy.ccs.ornl.gov:3128/
+
 # Slurm inherits nothing, so the xrootd settings come from here.
 set -a
 [[ -f .env ]] && . ./.env
@@ -38,13 +40,6 @@ XRD_DEST=${XRD_DEST:-}
 export XrdSecSSSKT=${XrdSecSSSKT:-${HOME}/.xrd/sss_lstream.keytab}
 XRD_URL=${XRD_URL:-root://sdfdtn006.slac.stanford.edu:3091}
 export XRD_NETWORKSTACK=IPv4
-
-# Lux compute nodes have no direct outbound access, so the client's HTTPS
-# calls to lclstream_api go through OLCF's proxy; apptainer passes these
-# into the container. The proxy only carries HTTP(S), not ZMQ's raw TCP.
-export http_proxy=${http_proxy:-http://proxy.ccs.ornl.gov:3128/}
-export https_proxy=${https_proxy:-http://proxy.ccs.ornl.gov:3128/}
-export no_proxy=${no_proxy:-localhost,127.0.0.0/8,*.ccs.ornl.gov}
 
 # Lustre, not NFS home: indexamajig's temp files and the stream land here.
 SCRATCH_DIR=${SCRATCH_DIR:-/lustre/orion/csc741/scratch/${USER}/crystfel_demo}
