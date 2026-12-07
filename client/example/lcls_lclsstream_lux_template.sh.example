@@ -44,7 +44,7 @@ env -u PYTHONPATH -u PYTHONHOME uv run --script ${HOME}/Projects/LCLStream/lclst
 --min-snr 7 --min-res 80 --max-res 3000 \
 --min-pix-count 3 --max-pix-count 100 \
 -g /cfg/$geometry_filename --indexing={{indexing_arg}} --zmq-request=next \
---copy-header=event_id --data-format=msgpack --no-data-timeout=180 -j 100 \
+--copy-header=event_id --data-format=msgpack --no-data-timeout=1800 -j 2 \
 ${cell_arg} {{extra_args}}"
 
 
