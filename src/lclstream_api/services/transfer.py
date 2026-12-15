@@ -185,8 +185,10 @@ async def create_transfer(
     # The caller must ensure request has been thoroughly
     # validated before calling.
     assert producer_job.spec.directory is not None
+    # Only write fields that were set: the producer's lclstreamer may be older
+    # than the models used here and rejects keys (or lacks defaults) it doesn't know.
     (Path(producer_job.spec.directory) / "lclstreamer.json").write_text(
-        request.model_dump_json(indent=2)
+        request.model_dump_json(indent=2, exclude_unset=True)
     )
 
     # 2. Create the forwarder job
