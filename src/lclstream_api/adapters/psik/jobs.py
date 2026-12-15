@@ -4,7 +4,7 @@ from pathlib import Path
 from secrets import token_urlsafe
 
 import psik
-from lclstreamer.models.parameters import (
+from lclstream_api.lclstreamer_param import (
     BinaryDataStreamingDataHandlerParameters,
     Parameters,
 )
