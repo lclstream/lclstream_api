@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import psik
 import psik.web
 from aiohttp.web import HTTPForbidden
-from lclstreamer.models.parameters import Parameters
+from lclstream_api.lclstreamer_param import Parameters
 from psik import Job, JobManager
 
 from ..adapters.psik.jobs import create_forwarder, create_producer

@@ -1,6 +1,6 @@
 import psik
 from fastapi import APIRouter, BackgroundTasks
-from lclstreamer.models.parameters import Parameters
+from lclstream_api.lclstreamer_param import Parameters
 from svcs.fastapi import DepContainer
 
 from ..adapters.store.ports import PortDatabase

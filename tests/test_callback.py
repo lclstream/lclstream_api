@@ -116,3 +116,33 @@ async def test_bad_signature(client):
     )
     assert response.status_code == 403
     assert xfer.states[ClientName.producer] == JobState.new
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "route"),
+    [
+        (ClientName.producer, "/callback/producer"),
+        (ClientName.cache, "/callback/forwarder"),
+    ],
+)
+async def test_remote_jobid(client, name, route):
+    """A job run through the psik backend calls back with the remote stamp,
+    which the API only knows from the `queued` transition's info."""
+    xfer, job = await add_transfer(client, name)
+    remote = "1700000000.123"
+    assert remote != job.stamp
+
+    def callback(state):
+        cb = Callback(jobid=remote, jobndx=1, state=state, info="")
+        return cb.model_dump_json()
+
+    # Unknown until the local job reports the remote id.
+    assert client.post(route, content=callback(JobState.active), headers=JSON).status_code == 404
+    xfer.transition(name, JobState.queued, 1, remote)
+    response = client.post(route, content=callback(JobState.active), headers=JSON)
+    assert response.status_code == 200
+    assert xfer.states[name] == JobState.active
+    # Another client's job with the same id is not confused with it.
+    other = "/callback/forwarder" if name == ClientName.producer else "/callback/producer"
+    assert client.post(other, content=callback(JobState.active), headers=JSON).status_code == 404

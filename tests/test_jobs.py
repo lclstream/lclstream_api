@@ -1,5 +1,5 @@
 import psik
-from lclstreamer.models.parameters import Parameters
+from lclstream_api.lclstreamer_param import Parameters
 
 from lclstream_api.adapters.psik.jobs import (
     create_forwarder,
