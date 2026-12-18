@@ -1,12 +1,9 @@
-import logging
 import time
 from enum import StrEnum
 
 from pydantic import BaseModel
 
 from ..core.enums import JobState
-
-_logger = logging.getLogger(__name__)
 
 
 class CacheMetrics(BaseModel):
@@ -24,7 +21,6 @@ def empty_metric() -> CacheMetrics:
 class ClientName(StrEnum):
     cache = "cache"
     producer = "producer"
-    consumer = "consumer"
 
 
 class PortTransition(BaseModel):
