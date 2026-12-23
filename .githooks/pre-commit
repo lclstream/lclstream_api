@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Mirrors the CI ruff steps. Enable with: git config core.hooksPath .githooks
+set -e
+uv run ruff check .
+uv run ruff format --check .

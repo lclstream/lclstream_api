@@ -9,7 +9,7 @@ the format:
 import logging
 
 from psik import Job
-from psik.models import JobID
+from psik.models import JobID, JobState
 
 from ...core.models import ClientName
 from ...services.transfer import Transfer
@@ -30,13 +30,34 @@ class XferDatabase:  # singleton
     def lookup_job(
         self, client: ClientName, jobid: JobID
     ) -> tuple[Transfer, Job | None]:
-        transfer_id = self.jobids[(client, jobid)]
+        transfer_id = self.jobids.get((client, jobid))
+        if transfer_id is None:
+            transfer_id = self._find_remote(client, jobid)
         xfer = self.jobs[transfer_id]
         if client == ClientName.producer:
             job = xfer.producer_job
         else:
             job = xfer.forwarder_job
         return xfer, job
+
+    def _find_remote(self, client: ClientName, jobid: JobID) -> int:
+        """Find the transfer whose job `client` ran as remote job `jobid`.
+
+        With the psik backend, each job is two jobs: the one this API created
+        (indexed in self.jobids by its stamp) and one run by a remote psik_api
+        under a different stamp.  Callbacks come from the remote job and carry
+        its stamp, which the API learns only from the local job's `queued`
+        transition (info = remote jobid).  Linear search; the table is small.
+        """
+        for transfer_id, xfer in self.jobs.items():
+            for t in xfer.log:
+                if (
+                    t.client == client
+                    and t.state == JobState.queued
+                    and t.info == jobid
+                ):
+                    return transfer_id
+        raise KeyError((client, jobid))
 
     def add(self, transfer_id: int, xfer: Transfer) -> None:
         if transfer_id in self.jobs:
