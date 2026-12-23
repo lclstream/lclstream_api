@@ -138,11 +138,19 @@ async def test_remote_jobid(client, name, route):
         return cb.model_dump_json()
 
     # Unknown until the local job reports the remote id.
-    assert client.post(route, content=callback(JobState.active), headers=JSON).status_code == 404
+    assert (
+        client.post(route, content=callback(JobState.active), headers=JSON).status_code
+        == 404
+    )
     xfer.transition(name, JobState.queued, 1, remote)
     response = client.post(route, content=callback(JobState.active), headers=JSON)
     assert response.status_code == 200
     assert xfer.states[name] == JobState.active
     # Another client's job with the same id is not confused with it.
-    other = "/callback/forwarder" if name == ClientName.producer else "/callback/producer"
-    assert client.post(other, content=callback(JobState.active), headers=JSON).status_code == 404
+    other = (
+        "/callback/forwarder" if name == ClientName.producer else "/callback/producer"
+    )
+    assert (
+        client.post(other, content=callback(JobState.active), headers=JSON).status_code
+        == 404
+    )

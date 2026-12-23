@@ -51,7 +51,11 @@ class XferDatabase:  # singleton
         """
         for transfer_id, xfer in self.jobs.items():
             for t in xfer.log:
-                if t.client == client and t.state == JobState.queued and t.info == jobid:
+                if (
+                    t.client == client
+                    and t.state == JobState.queued
+                    and t.info == jobid
+                ):
                     return transfer_id
         raise KeyError((client, jobid))
 

@@ -338,6 +338,11 @@ directory.  If you set the `LCLSTREAM_API_CONFIG`
 environment variable to point at your own json file, it
 will override the one in `$VIRTUAL_ENV/etc`.
 
+Enable the pre-commit hook (runs the same `ruff check` and
+`ruff format --check` as CI) with:
+
+    git config core.hooksPath .githooks
+
 For testing, you can create a self-signed identity
 using
 
